@@ -56,9 +56,12 @@ fn plainInteger(s: []const u8, buf: *[24]u8) ?[]const u8 {
     var i: usize = 0;
     const neg = s.len != 0 and s[0] == '-';
     if (neg) i = 1;
-    // Significant digits (integer part then fraction), leading zeros dropped.
-    var digits: [64]u8 = undefined; // room for trailing fraction zeros
+    // Significant digits (integer part then fraction): leading zeros are
+    // dropped, and a run of zeros is only counted (`pending`) until a later
+    // non-zero digit shows it is not trailing. So no input length overflows.
+    var digits: [20]u8 = undefined; // u64 max has 20 digits
     var n: usize = 0;
+    var pending: usize = 0;
     var frac_len: i64 = 0;
     var in_frac = false;
     while (i < s.len) : (i += 1) {
@@ -67,28 +70,34 @@ fn plainInteger(s: []const u8, buf: *[24]u8) ?[]const u8 {
             in_frac = true;
         } else if (c >= '0' and c <= '9') {
             if (in_frac) frac_len += 1;
-            if (n == 0 and c == '0') continue;
-            if (n == digits.len) return null;
+            if (c == '0') {
+                if (n != 0) pending += 1;
+                continue;
+            }
+            if (pending >= digits.len or n + pending >= digits.len) return null;
+            @memset(digits[n..][0..pending], '0');
+            n += pending;
+            pending = 0;
             digits[n] = c;
             n += 1;
         } else break; // 'e' or 'E'
-    }
-    var exp: i64 = 0;
-    if (i < s.len) {
-        exp = std.fmt.parseInt(i64, s[i + 1 ..], 10) catch return null;
     }
     if (n == 0) {
         buf[0] = '0';
         return buf[0..1];
     }
-    // value = digits * 10^shift
-    var shift = exp - frac_len;
-    while (shift < 0 and digits[n - 1] == '0') {
-        n -= 1;
-        shift += 1;
+    var exp: i64 = 0;
+    if (i < s.len) {
+        exp = std.fmt.parseInt(i64, s[i + 1 ..], 10) catch return null;
+        // Far beyond any exponent that could yield a u64, and small enough
+        // that the arithmetic below cannot overflow.
+        const bound: i64 = 1 << 40;
+        if (exp > bound or exp < -bound) return null;
     }
+    // value = digits[0..n] * 10^shift
+    const shift = exp - frac_len + @as(i64, @intCast(pending));
     if (shift < 0) return null; // a non-zero digit after the decimal point
-    if (shift > 20 or n + @as(usize, @intCast(shift)) > 20) return null; // u64 max has 20 digits
+    if (shift > 20 or n + @as(usize, @intCast(shift)) > 20) return null;
     var k: usize = 0;
     if (neg) {
         buf[0] = '-';
@@ -442,4 +451,82 @@ test "emitDocument frees its partial output when emission fails" {
     const um = storemod.UseModel{ .id = "u", .floor = .{ .float = std.math.inf(f64) } };
     // std.testing.allocator fails the test if the partial buffer leaks.
     try std.testing.expectError(error.NonFiniteNumber, emitDocument(std.testing.allocator, &s, &tids, &.{}, um, "a"));
+}
+
+test "plainInteger: extreme exponents and long zero runs neither panic nor lose the integer" {
+    var buf: [24]u8 = undefined;
+    // i64-min exponent overflowed `exp - frac_len` (a panic in safe builds).
+    try std.testing.expect(plainInteger("1.0e-9223372036854775808", &buf) == null);
+    try std.testing.expect(plainInteger("1e9223372036854775807", &buf) == null);
+    try std.testing.expect(plainInteger("1e99999999999999999999999999", &buf) == null);
+    try std.testing.expectEqualStrings("0", plainInteger("0.0e-9223372036854775808", &buf).?);
+    // More trailing zeros than any fixed digit buffer.
+    try std.testing.expectEqualStrings("1", plainInteger("1." ++ "0" ** 64, &buf).?);
+    try std.testing.expectEqualStrings("-7", plainInteger("-7." ++ "0" ** 5000, &buf).?);
+    try std.testing.expectEqualStrings("12", plainInteger("12" ++ "0" ** 300 ++ "e-300", &buf).?);
+    try std.testing.expectEqualStrings("100", plainInteger("0." ++ "0" ** 97 ++ "1e100", &buf).?);
+    // Zeros in the middle are significant.
+    try std.testing.expectEqualStrings("1001", plainInteger("100.1e1", &buf).?);
+    try std.testing.expect(plainInteger("1." ++ "0" ** 64 ++ "1", &buf) == null);
+}
+
+test "plainInteger agrees with exact arithmetic on random respellings" {
+    // Property: any respelling of an integer v <= u64 max (digits shifted
+    // across the point, zeros padded, exponent compensating) yields v's plain
+    // spelling; making it non-integral yields null. Fixed seed: reproducible.
+    var prng = std.Random.DefaultPrng.init(0x7065_7376);
+    const r = prng.random();
+    var plain_buf: [24]u8 = undefined;
+    var out_buf: [24]u8 = undefined;
+    var s: std.ArrayListUnmanaged(u8) = .empty;
+    defer s.deinit(std.testing.allocator);
+    const a = std.testing.allocator;
+
+    var iter: usize = 0;
+    while (iter < 20_000) : (iter += 1) {
+        const v: u64 = switch (r.uintLessThan(u8, 4)) {
+            0 => r.int(u64),
+            1 => r.uintLessThan(u64, 1000),
+            2 => std.math.maxInt(u64) - r.uintLessThan(u64, 3),
+            else => r.uintLessThan(u64, 1_000_000) * std.math.pow(u64, 10, r.uintLessThan(u64, 13)),
+        };
+        const plain = try std.fmt.bufPrint(&plain_buf, "{d}", .{v});
+        const neg = r.boolean();
+        // Move the point `left` places into the digits, pad `pad` zeros.
+        const left = r.uintLessThan(usize, plain.len + 3);
+        const pad = r.uintLessThan(usize, 90);
+        const integral = r.uintLessThan(u8, 5) != 0;
+
+        s.clearRetainingCapacity();
+        if (neg) try s.append(a, '-');
+        if (left >= plain.len) {
+            try s.appendSlice(a, "0.");
+            try s.appendNTimes(a, '0', left - plain.len);
+            try s.appendSlice(a, plain);
+        } else {
+            try s.appendSlice(a, plain[0 .. plain.len - left]);
+            try s.append(a, '.');
+            try s.appendSlice(a, plain[plain.len - left ..]);
+        }
+        try s.appendNTimes(a, '0', pad);
+        if (!integral) try s.append(a, '1' + r.uintLessThan(u8, 9));
+        if (left != 0 or r.boolean()) {
+            try s.append(a, if (r.boolean()) 'e' else 'E');
+            if (r.boolean()) try s.append(a, '+');
+            try s.print(a, "{d}", .{left});
+        } else if (s.items[s.items.len - 1] == '.') {
+            try s.append(a, '0');
+        }
+
+        errdefer std.debug.print("input: {s} (v={d})\n", .{ s.items, v });
+        const got = plainInteger(s.items, &out_buf);
+        if (!integral) {
+            try std.testing.expect(got == null);
+        } else if (v == 0) {
+            try std.testing.expectEqualStrings("0", got.?);
+        } else {
+            try std.testing.expectEqualStrings(plain, got.?[@intFromBool(neg)..]);
+            try std.testing.expectEqual(neg, got.?[0] == '-');
+        }
+    }
 }
