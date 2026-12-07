@@ -20,7 +20,8 @@ pin faulted on the self-loop, cycle and duplicate id, but returned
 `+p-sufficient+` for the wrong-arity and empty-id documents. A float such as
 `+1e300+` in a grade or floor aborted `+voc invoke+` (exit 134) at a
 `+catch unreachable+` over a 40-byte buffer. Numbers are now kept as their
-source text and re-emitted verbatim, and the emitter returns an error where it
+source text and re-emitted as written (an exact integer spelled `+1.0+` or
+`+1e0+` is still emitted as `+1+`, as before), and the emitter returns an error where it
 used to assert. Referential faults now report the edge's line instead of
 line 0.
 

@@ -111,7 +111,11 @@ pub const Store = struct {
     fn failOn(self: *Store, line: usize, msg: []const u8, subject: []const u8) StoreError {
         self.diag.line = line;
         self.diag.msg = msg;
-        const n = @min(subject.len, self.diag.subject_buf.len);
+        var n = @min(subject.len, self.diag.subject_buf.len);
+        // Never cut inside a UTF-8 character: back off over continuation bytes.
+        if (n < subject.len) {
+            while (n > 0 and (subject[n] & 0xC0) == 0x80) n -= 1;
+        }
         @memcpy(self.diag.subject_buf[0..n], subject[0..n]);
         self.diag.subject_len = n;
         return StoreError.Validation;
@@ -159,7 +163,7 @@ pub const Store = struct {
             const line = std.mem.trim(u8, raw, " \t\r");
             if (line.len == 0 or line[0] == '#') continue;
             // parse_numbers=false: numbers are kept as their source text, so
-            // they are re-emitted verbatim. Parsing to f64 and re-printing is
+            // the emitter decides their spelling (emit.zig). Parsing to f64 and re-printing is
             // lossy, and is what overflowed the emitter's buffer (1e300).
             const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{ .parse_numbers = false }) catch
                 return self.fail(lineno, "invalid JSON");
@@ -579,4 +583,13 @@ test "longer cycle through a fuse is refused, naming an edge ON the cycle" {
 
 test "referential faults carry the edge's line and id" {
     try expectFault("{\"t\":\"edge\",\"id\":\"e9\",\"effect\":\"preserve\",\"inputs\":[\"a\"],\"output\":\"b\",\"grade\":{\"g\":1},\"warrant_id\":\"nope\"}\n", 6, "unknown warrant", "e9");
+}
+
+test "a truncated diagnostic subject stays valid UTF-8" {
+    const id = "x" ** 95 ++ "\u{e9}"; // 97 bytes: the cut at 96 would split the é
+    const src = t_head ++ comptime edgeLine(id, "preserve", "[\"a\"]", "b") ++ edgeLine(id, "preserve", "[\"b\"]", "c");
+    var diag = Diag{};
+    try std.testing.expectError(StoreError.Validation, Store.load(std.testing.allocator, src, &diag));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(diag.subject()));
+    try std.testing.expectEqualStrings("x" ** 95, diag.subject());
 }

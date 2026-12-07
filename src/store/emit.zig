@@ -65,7 +65,25 @@ fn writeValue(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: std.jso
             const s = std.fmt.bufPrint(&buf, "{d}", .{f}) catch return error.NumberTooLong;
             try out.appendSlice(a, s);
         },
-        .number_string => |s| try out.appendSlice(a, s),
+        .number_string => |s| {
+            // An integral value spelled with a fraction or exponent (`1.0`,
+            // `1e0`) is an integer to JSON Schema, but the checker reads only
+            // the plain spelling. Emit that spelling (as RFC 8785 would) when
+            // the value is exactly an integer in f64; anything else, including
+            // integers too large for that, is written as it was read.
+            if (!std.json.isNumberFormattedLikeAnInteger(s)) {
+                if (std.fmt.parseFloat(f64, s)) |f| {
+                    const limit: f64 = 9007199254740992.0; // 2^53
+                    if (std.math.isFinite(f) and @trunc(f) == f and @abs(f) < limit) {
+                        var buf: [24]u8 = undefined;
+                        const i: i64 = @intFromFloat(f);
+                        const txt = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return error.NumberTooLong;
+                        return out.appendSlice(a, txt);
+                    }
+                } else |_| {}
+            }
+            try out.appendSlice(a, s);
+        },
         .string => |s| try writeJsonString(out, a, s),
         .array => |arr| {
             try out.append(a, '[');
@@ -102,6 +120,7 @@ pub fn emitDocument(
     target_id: []const u8,
 ) EmitError![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(a);
     try out.appendSlice(a,
         \\{"$schema":"https://github.com/hyperpolymath/trope-checker/schemas/trope-ir.schema.json","version":"0.2","profile":"prevent","nodes":[
     );
@@ -306,8 +325,9 @@ fn emitFloorFor(comptime number: []const u8) ![]u8 {
     return std.testing.allocator.dupe(u8, doc);
 }
 
-test "numbers are re-emitted verbatim, whatever their magnitude or spelling" {
+test "non-integral and out-of-range numbers are re-emitted verbatim" {
     // 1e300 reached `catch unreachable` (a 40-byte buffer; `{d}` needs 301).
+    // None of these is an exact f64 integer below 2^53, so each is verbatim.
     inline for (.{ "1e300", "-1E+308", "5e-324", "1.50", "6", "1e999", "123456789012345678901234567890" }) |n| {
         const doc = try emitFloorFor(n);
         defer std.testing.allocator.free(doc);
@@ -330,4 +350,35 @@ test "writeValue returns an error, never panics, on a float JSON cannot carry" {
     out.clearRetainingCapacity();
     try writeValue(&out, a, .{ .integer = std.math.minInt(i64) });
     try std.testing.expectEqualStrings("-9223372036854775808", out.items);
+}
+
+test "integral numbers emit as plain integers however they are spelled" {
+    // `1.0` and `1e0` are integers to JSON Schema, and the old formatter
+    // emitted them as `1`; verbatim emission made the pinned checker reject them.
+    const want = try emitFloorFor("1");
+    defer std.testing.allocator.free(want);
+    inline for (.{ "1e0", "1.0", "10E-1", "0.1e1", "1.000" }) |n| {
+        const got = try emitFloorFor(n);
+        defer std.testing.allocator.free(got);
+        try std.testing.expectEqualStrings(want, got);
+    }
+    const zero = try emitFloorFor("-0.0");
+    defer std.testing.allocator.free(zero);
+    try std.testing.expect(std.mem.indexOf(u8, zero, "\"delta\":0}") != null);
+    // Not exactly representable as an integer in f64: left as written.
+    const big = try emitFloorFor("9007199254740993.0");
+    defer std.testing.allocator.free(big);
+    try std.testing.expect(std.mem.indexOf(u8, big, "\"delta\":9007199254740993.0}") != null);
+}
+
+test "emitDocument frees its partial output when emission fails" {
+    var diag = storemod.Diag{};
+    var s = try storemod.Store.load(std.testing.allocator,
+        \\{"t":"trope","id":"a","quality":"q","bearer":"b","context":"c","record":"r"}
+    , &diag);
+    defer s.deinit();
+    var tids = [_][]const u8{"a"};
+    const um = storemod.UseModel{ .id = "u", .floor = .{ .float = std.math.inf(f64) } };
+    // std.testing.allocator fails the test if the partial buffer leaks.
+    try std.testing.expectError(error.NonFiniteNumber, emitDocument(std.testing.allocator, &s, &tids, &.{}, um, "a"));
 }
