@@ -13,7 +13,7 @@
 const std = @import("std");
 const storemod = @import("store.zig");
 
-fn writeJsonString(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, s: []const u8) !void {
+fn writeJsonString(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, s: []const u8) error{ NumberTooLong, OutOfMemory }!void {
     try out.append(a, '"');
     for (s) |c| {
         switch (c) {
@@ -25,7 +25,7 @@ fn writeJsonString(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, s: []
             else => {
                 if (c < 0x20) {
                     var buf: [6]u8 = undefined;
-                    const hex = std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c}) catch unreachable;
+                    const hex = std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c}) catch return error.NumberTooLong;
                     try out.appendSlice(a, hex);
                 } else {
                     try out.append(a, c);
@@ -36,18 +36,33 @@ fn writeJsonString(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, s: []
     try out.append(a, '"');
 }
 
-fn writeValue(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: std.json.Value) !void {
+/// Faults the emitter reports instead of asserting. A store loaded by
+/// Store.load never produces them (numbers arrive as `.number_string` and are
+/// written verbatim); they guard `Value`s built any other way.
+pub const EmitError = error{
+    /// NaN or an infinity: JSON has no spelling for it.
+    NonFiniteNumber,
+    /// A number or escape did not fit its formatting buffer.
+    NumberTooLong,
+    OutOfMemory,
+};
+
+fn writeValue(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: std.json.Value) EmitError!void {
     switch (v) {
         .null => try out.appendSlice(a, "null"),
         .bool => |b| try out.appendSlice(a, if (b) "true" else "false"),
         .integer => |i| {
             var buf: [24]u8 = undefined;
-            const s = std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable;
+            const s = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return error.NumberTooLong;
             try out.appendSlice(a, s);
         },
         .float => |f| {
-            var buf: [40]u8 = undefined;
-            const s = std.fmt.bufPrint(&buf, "{d}", .{f}) catch unreachable;
+            if (!std.math.isFinite(f)) return error.NonFiniteNumber;
+            // `{d}` prints a float positionally, never in exponent form: up to
+            // 309 integer digits (f64 max) or ~343 chars (smallest subnormal
+            // at 17 significant digits). The old 40-byte buffer overflowed.
+            var buf: [512]u8 = undefined;
+            const s = std.fmt.bufPrint(&buf, "{d}", .{f}) catch return error.NumberTooLong;
             try out.appendSlice(a, s);
         },
         .number_string => |s| try out.appendSlice(a, s),
@@ -85,7 +100,7 @@ pub fn emitDocument(
     edge_indices: []usize,
     um: storemod.UseModel,
     target_id: []const u8,
-) ![]u8 {
+) EmitError![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     try out.appendSlice(a,
         \\{"$schema":"https://github.com/hyperpolymath/trope-checker/schemas/trope-ir.schema.json","version":"0.2","profile":"prevent","nodes":[
@@ -165,4 +180,154 @@ test "emitted document round-trips as JSON with required keys" {
     try std.testing.expectEqual(@as(i64, 6), delta.integer);
     // use_model targets the invoked trope
     try std.testing.expectEqualStrings("b", obj.get("use_model").?.object.get("output").?.string);
+}
+
+// --- Buffer lifetime (main.zig frees the input once load() returns) ---------
+// Settled empirically, not by reading: (1) no slice the store holds may point
+// into the input buffer; (2) after the buffer is poisoned and freed, the
+// emitted document is byte-identical. Both run under std.testing.allocator.
+
+fn aliases(buf: []const u8, s: []const u8) bool {
+    if (s.len == 0) return false;
+    const b0 = @intFromPtr(buf.ptr);
+    const s0 = @intFromPtr(s.ptr);
+    return s0 < b0 + buf.len and s0 + s.len > b0;
+}
+
+fn valueAliases(buf: []const u8, v: std.json.Value) bool {
+    switch (v) {
+        .null, .bool, .integer, .float => return false,
+        .number_string, .string => |s| return aliases(buf, s),
+        .array => |arr| {
+            for (arr.items) |item| if (valueAliases(buf, item)) return true;
+            return false;
+        },
+        .object => |obj| {
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                if (aliases(buf, entry.key_ptr.*)) return true;
+                if (valueAliases(buf, entry.value_ptr.*)) return true;
+            }
+            return false;
+        },
+    }
+}
+
+fn expectStoreOwnsItsStrings(src: []const u8) !void {
+    const gpa = std.testing.allocator;
+    const buf = try gpa.dupe(u8, src);
+    var buf_live = true;
+    defer if (buf_live) gpa.free(buf);
+
+    var diag = storemod.Diag{};
+    var s = try storemod.Store.load(gpa, buf, &diag);
+    defer s.deinit();
+
+    for (s.tropes.keys(), s.tropes.values()) |k, tr| {
+        try std.testing.expect(!aliases(buf, k));
+        inline for (.{ tr.id, tr.quality, tr.bearer, tr.context, tr.record }) |f|
+            try std.testing.expect(!aliases(buf, f));
+    }
+    for (s.edges.items) |e| {
+        inline for (.{ e.id, e.effect, e.output, e.warrant_id, e.source }) |f|
+            try std.testing.expect(!aliases(buf, f));
+        for (e.inputs) |inp| try std.testing.expect(!aliases(buf, inp));
+        try std.testing.expect(!valueAliases(buf, e.grade));
+    }
+    for (s.use_models.keys(), s.use_models.values()) |k, um| {
+        try std.testing.expect(!aliases(buf, k));
+        try std.testing.expect(!aliases(buf, um.id));
+        try std.testing.expect(!valueAliases(buf, um.floor));
+    }
+    for (s.warrants.keys()) |k| try std.testing.expect(!aliases(buf, k));
+
+    const a = s.arena.allocator();
+    const target = s.tropes.keys()[s.tropes.count() - 1];
+    const um = s.use_models.values()[0];
+    var eidx: std.ArrayListUnmanaged(usize) = .empty;
+    var tids: std.ArrayListUnmanaged([]const u8) = .empty;
+    try s.pathInto(target, &eidx, &tids);
+    const before = try emitDocument(a, &s, tids.items, eidx.items, um, target);
+
+    // Poison, then free: exactly what `defer gpa.free(bytes)` does in main.zig,
+    // made deterministic. A dangling slice would now read 0xAA.
+    @memset(buf, 0xAA);
+    gpa.free(buf);
+    buf_live = false;
+
+    var eidx2: std.ArrayListUnmanaged(usize) = .empty;
+    var tids2: std.ArrayListUnmanaged([]const u8) = .empty;
+    try s.pathInto(target, &eidx2, &tids2);
+    const after = try emitDocument(a, &s, tids2.items, eidx2.items, um, target);
+    try std.testing.expectEqualStrings(before, after);
+    try std.testing.expect(std.mem.indexOfScalar(u8, after, 0xAA) == null);
+}
+
+test "store owns its strings: canonical fixture survives the input buffer being freed" {
+    try expectStoreOwnsItsStrings(@embedFile("canonical_fixture"));
+}
+
+test "store owns its strings: strings with escapes, numbers and nested values" {
+    try expectStoreOwnsItsStrings(
+        \\{"t":"warrant","id":"w\u00e9"}
+        \\{"t":"trope","id":"a","quality":"plain","bearer":"esc\"aped\n","context":"c","record":"r"}
+        \\{"t":"trope","id":"b","quality":"q","bearer":"b","context":"","record":"r"}
+        \\{"t":"edge","id":"e1","effect":"attenuate","inputs":["a"],"output":"b","grade":{"fate":{"quality":{"k":"Attenuated","delta":6}},"x":[1.5,"s",123456789012345678901234567890]},"warrant_id":"w\u00e9","source":"src"}
+        \\{"t":"use_model","id":"u","floor":{"fate":{"quality":{"k":"Attenuated","delta":"inf"}}}}
+    );
+}
+
+test "negative fixture: diagnostic survives the input buffer being freed" {
+    const gpa = std.testing.allocator;
+    const buf = try gpa.dupe(u8, @embedFile("unwarranted_fixture"));
+    var diag = storemod.Diag{};
+    try std.testing.expectError(storemod.StoreError.Validation, storemod.Store.load(gpa, buf, &diag));
+    @memset(buf, 0xAA);
+    gpa.free(buf);
+    try std.testing.expect(std.mem.indexOf(u8, diag.msg, "unknown warrant") != null);
+    try std.testing.expectEqualStrings("e_substitution", diag.subject());
+}
+
+// --- Number emission ---------------------------------------------------------
+
+fn emitFloorFor(comptime number: []const u8) ![]u8 {
+    const src =
+        \\{"t":"trope","id":"a","quality":"q","bearer":"b","context":"c","record":"r"}
+        \\{"t":"use_model","id":"u","floor":{"fate":{"quality":{"k":"Attenuated","delta":
+    ++ number ++ "}}}}";
+    var diag = storemod.Diag{};
+    var s = try storemod.Store.load(std.testing.allocator, src, &diag);
+    defer s.deinit();
+    const a = s.arena.allocator();
+    var eidx: std.ArrayListUnmanaged(usize) = .empty;
+    var tids: std.ArrayListUnmanaged([]const u8) = .empty;
+    try s.pathInto("a", &eidx, &tids);
+    const doc = try emitDocument(a, &s, tids.items, eidx.items, s.use_models.get("u").?, "a");
+    return std.testing.allocator.dupe(u8, doc);
+}
+
+test "numbers are re-emitted verbatim, whatever their magnitude or spelling" {
+    // 1e300 reached `catch unreachable` (a 40-byte buffer; `{d}` needs 301).
+    inline for (.{ "1e300", "-1E+308", "5e-324", "1.50", "6", "1e999", "123456789012345678901234567890" }) |n| {
+        const doc = try emitFloorFor(n);
+        defer std.testing.allocator.free(doc);
+        try std.testing.expect(std.mem.indexOf(u8, doc, "\"delta\":" ++ n ++ "}") != null);
+    }
+}
+
+test "writeValue returns an error, never panics, on a float JSON cannot carry" {
+    const a = std.testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(a);
+    try std.testing.expectError(error.NonFiniteNumber, writeValue(&out, a, .{ .float = std.math.inf(f64) }));
+    try std.testing.expectError(error.NonFiniteNumber, writeValue(&out, a, .{ .float = std.math.nan(f64) }));
+    // Finite floats of any magnitude are written and read back equal.
+    inline for (.{ 1e300, -1.7976931348623157e308, 5e-324, 0.1 }) |f| {
+        out.clearRetainingCapacity();
+        try writeValue(&out, a, .{ .float = f });
+        try std.testing.expectEqual(@as(f64, f), try std.fmt.parseFloat(f64, out.items));
+    }
+    out.clearRetainingCapacity();
+    try writeValue(&out, a, .{ .integer = std.math.minInt(i64) });
+    try std.testing.expectEqualStrings("-9223372036854775808", out.items);
 }

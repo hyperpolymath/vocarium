@@ -66,15 +66,25 @@ fn loadStore(io: Io, gpa: std.mem.Allocator, path: []const u8, diag: *storemod.D
         errPrint(io, "voc: cannot read {s}: {s}\n", .{ path, @errorName(e) });
         return null;
     };
+    // Safe: Store.load copies everything it keeps (see its OWNERSHIP note; the
+    // "store owns its strings" tests fail if that ever stops being true).
     defer gpa.free(bytes);
     return storemod.Store.load(gpa, bytes, diag) catch null;
+}
+
+fn reportFault(io: Io, diag: *const storemod.Diag) void {
+    if (diag.subject().len != 0) {
+        errPrint(io, "voc: validation fault (line {d}): {s} [{s}]\n", .{ diag.line, diag.msg, diag.subject() });
+    } else {
+        errPrint(io, "voc: validation fault (line {d}): {s}\n", .{ diag.line, diag.msg });
+    }
 }
 
 fn runIngest(io: Io, gpa: std.mem.Allocator, path: []const u8) u8 {
     var diag = storemod.Diag{};
     var s = loadStore(io, gpa, path, &diag) orelse {
         if (diag.msg.len != 0) {
-            errPrint(io, "voc: validation fault (line {d}): {s}\n", .{ diag.line, diag.msg });
+            reportFault(io, &diag);
             return 2;
         }
         return 3;
@@ -124,7 +134,7 @@ fn runInvoke(io: Io, gpa: std.mem.Allocator, rest: []const [:0]const u8) u8 {
     var diag = storemod.Diag{};
     var s = loadStore(io, gpa, sp, &diag) orelse {
         if (diag.msg.len != 0) {
-            errPrint(io, "voc: validation fault (line {d}): {s}\n", .{ diag.line, diag.msg });
+            reportFault(io, &diag);
             return 2;
         }
         return 3;
@@ -144,7 +154,10 @@ fn runInvoke(io: Io, gpa: std.mem.Allocator, rest: []const [:0]const u8) u8 {
     var eidx: std.ArrayListUnmanaged(usize) = .empty;
     var tids: std.ArrayListUnmanaged([]const u8) = .empty;
     s.pathInto(target_id, &eidx, &tids) catch return 3;
-    const doc = emitmod.emitDocument(a, &s, tids.items, eidx.items, um, target_id) catch return 3;
+    const doc = emitmod.emitDocument(a, &s, tids.items, eidx.items, um, target_id) catch |e| {
+        errPrint(io, "voc: cannot emit the document: {s}\n", .{@errorName(e)});
+        return if (e == error.OutOfMemory) 3 else 2;
+    };
     Io.File.stdout().writeStreamingAll(io, doc) catch return 3;
     return 0;
 }
