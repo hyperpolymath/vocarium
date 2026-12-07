@@ -47,6 +47,62 @@ pub const EmitError = error{
     OutOfMemory,
 };
 
+/// If the JSON number `s` is spelled with a fraction or exponent but denotes
+/// an integer of magnitude at most u64 max, return its plain decimal spelling
+/// (written into `buf`). Otherwise null: the caller writes `s` unchanged.
+/// Decided on the decimal text alone — no float, so no rounding.
+fn plainInteger(s: []const u8, buf: *[24]u8) ?[]const u8 {
+    if (std.json.isNumberFormattedLikeAnInteger(s)) return null;
+    var i: usize = 0;
+    const neg = s.len != 0 and s[0] == '-';
+    if (neg) i = 1;
+    // Significant digits (integer part then fraction), leading zeros dropped.
+    var digits: [64]u8 = undefined; // room for trailing fraction zeros
+    var n: usize = 0;
+    var frac_len: i64 = 0;
+    var in_frac = false;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (c == '.') {
+            in_frac = true;
+        } else if (c >= '0' and c <= '9') {
+            if (in_frac) frac_len += 1;
+            if (n == 0 and c == '0') continue;
+            if (n == digits.len) return null;
+            digits[n] = c;
+            n += 1;
+        } else break; // 'e' or 'E'
+    }
+    var exp: i64 = 0;
+    if (i < s.len) {
+        exp = std.fmt.parseInt(i64, s[i + 1 ..], 10) catch return null;
+    }
+    if (n == 0) {
+        buf[0] = '0';
+        return buf[0..1];
+    }
+    // value = digits * 10^shift
+    var shift = exp - frac_len;
+    while (shift < 0 and digits[n - 1] == '0') {
+        n -= 1;
+        shift += 1;
+    }
+    if (shift < 0) return null; // a non-zero digit after the decimal point
+    if (shift > 20 or n + @as(usize, @intCast(shift)) > 20) return null; // u64 max has 20 digits
+    var k: usize = 0;
+    if (neg) {
+        buf[0] = '-';
+        k = 1;
+    }
+    @memcpy(buf[k..][0..n], digits[0..n]);
+    k += n;
+    @memset(buf[k..][0..@intCast(shift)], '0');
+    k += @intCast(shift);
+    const mag = buf[@intFromBool(neg)..k];
+    _ = std.fmt.parseInt(u64, mag, 10) catch return null; // beyond u64
+    return buf[0..k];
+}
+
 fn writeValue(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: std.json.Value) EmitError!void {
     switch (v) {
         .null => try out.appendSlice(a, "null"),
@@ -68,21 +124,10 @@ fn writeValue(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: std.jso
         .number_string => |s| {
             // An integral value spelled with a fraction or exponent (`1.0`,
             // `1e0`) is an integer to JSON Schema, but the checker reads only
-            // the plain spelling. Emit that spelling (as RFC 8785 would) when
-            // the value is exactly an integer in f64; anything else, including
-            // integers too large for that, is written as it was read.
-            if (!std.json.isNumberFormattedLikeAnInteger(s)) {
-                if (std.fmt.parseFloat(f64, s)) |f| {
-                    const limit: f64 = 9007199254740992.0; // 2^53
-                    if (std.math.isFinite(f) and @trunc(f) == f and @abs(f) < limit) {
-                        var buf: [24]u8 = undefined;
-                        const i: i64 = @intFromFloat(f);
-                        const txt = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return error.NumberTooLong;
-                        return out.appendSlice(a, txt);
-                    }
-                } else |_| {}
-            }
-            try out.appendSlice(a, s);
+            // the plain spelling, so emit that. Everything else is written
+            // exactly as it was read.
+            var buf: [24]u8 = undefined;
+            try out.appendSlice(a, plainInteger(s, &buf) orelse s);
         },
         .string => |s| try writeJsonString(out, a, s),
         .array => |arr| {
@@ -327,7 +372,8 @@ fn emitFloorFor(comptime number: []const u8) ![]u8 {
 
 test "non-integral and out-of-range numbers are re-emitted verbatim" {
     // 1e300 reached `catch unreachable` (a 40-byte buffer; `{d}` needs 301).
-    // None of these is an exact f64 integer below 2^53, so each is verbatim.
+    // None of these is an integer of magnitude <= u64 max spelled with a
+    // fraction or exponent, so each is verbatim.
     inline for (.{ "1e300", "-1E+308", "5e-324", "1.50", "6", "1e999", "123456789012345678901234567890" }) |n| {
         const doc = try emitFloorFor(n);
         defer std.testing.allocator.free(doc);
@@ -365,10 +411,25 @@ test "integral numbers emit as plain integers however they are spelled" {
     const zero = try emitFloorFor("-0.0");
     defer std.testing.allocator.free(zero);
     try std.testing.expect(std.mem.indexOf(u8, zero, "\"delta\":0}") != null);
-    // Not exactly representable as an integer in f64: left as written.
-    const big = try emitFloorFor("9007199254740993.0");
-    defer std.testing.allocator.free(big);
-    try std.testing.expect(std.mem.indexOf(u8, big, "\"delta\":9007199254740993.0}") != null);
+    // Decided on the decimal text, so there is no f64 rounding: integers
+    // beyond 2^53 keep every digit, and a near-integer is not rounded to one.
+    inline for (.{
+        .{ "9007199254740992.0", "9007199254740992" },
+        .{ "9007199254740993.0", "9007199254740993" },
+        .{ "18446744073709551615.0", "18446744073709551615" }, // u64 max
+        .{ "-12.50e1", "-125" },
+        .{ "1200e-2", "12" },
+        .{ "0e5", "0" },
+        .{ "1.0000000000000001", "1.0000000000000001" },
+        .{ "0.99999999999999999", "0.99999999999999999" },
+        .{ "18446744073709551616.0", "18446744073709551616.0" }, // > u64: as written
+        .{ "1e-1", "1e-1" },
+    }) |c| {
+        const doc = try emitFloorFor(c[0]);
+        defer std.testing.allocator.free(doc);
+        errdefer std.debug.print("case {s}: {s}\n", .{ c[0], doc });
+        try std.testing.expect(std.mem.indexOf(u8, doc, "\"delta\":" ++ c[1] ++ "}") != null);
+    }
 }
 
 test "emitDocument frees its partial output when emission fails" {
