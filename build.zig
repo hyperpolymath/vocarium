@@ -23,6 +23,10 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    // The on-disk fixtures, so the unit tests exercise exactly what the gate
+    // ingests (they live outside the module root, hence the named imports).
+    tests.root_module.addAnonymousImport("canonical_fixture", .{ .root_source_file = b.path("examples/vocarium-ingest.jsonl") });
+    tests.root_module.addAnonymousImport("unwarranted_fixture", .{ .root_source_file = b.path("tests/e2e/fixtures/unwarranted.jsonl") });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);

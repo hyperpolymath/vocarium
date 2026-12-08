@@ -10,6 +10,33 @@ https://semver.org/spec/v2.0.0.html[Semantic Versioning].
 
 ==== Fixed
 
+* *`+voc+` accepted stores that are not well-formed DAGs, and panicked on a
+large float (2026-12-07).* Found by reading, then confirmed by running the
+unmodified binary. `+Store.load+` now refuses, with the line and edge id: a
+self-loop edge; a `+fuse+` without exactly 2 inputs or any other effect without
+exactly 1 (the IR schema's arity rule); an empty or duplicate edge id; and any
+cycle. Before, `+voc+` emitted IR for all of these: `+tropecheck-rs+` at the gate
+pin faulted on the self-loop, cycle and duplicate id, but returned
+`+p-sufficient+` for the wrong-arity and empty-id documents. A float such as
+`+1e300+` in a grade or floor aborted `+voc invoke+` (exit 134) at a
+`+catch unreachable+` over a 40-byte buffer. Numbers are now kept as their
+source text and re-emitted as written (an exact integer spelled `+1.0+` or
+`+1e0+` is still emitted as `+1+`, as before), and the emitter returns an error where it
+used to assert. Referential faults now report the edge's line instead of
+line 0.
+
+* *`+emit.zig+`'s tests never ran (2026-12-07).* `+zig build test+` roots at
+`+store.zig+`, which did not reference `+emit.zig+`, so the emitter's test was
+never compiled: 6 tests ran, 7 existed. It is now wired in, and the two on-disk
+fixtures are embedded so the unit tests load exactly what the gate ingests.
+
+* *Refuted: the input buffer freed in `+main.zig+` is not a use-after-free
+(2026-12-07).* `+std.json+`'s `+Value+` parser copies every string, key and
+number in Zig 0.16.0, so the store holds no slice into the buffer. That is an
+implementation detail, not a documented guarantee, so tests now pin it: they
+check that no stored slice points into the input and that the emitted document
+is byte-identical after the buffer is poisoned and freed.
+
 * *`+mise.toml+` declared `+zig = "latest+` while `+.tool-versions+` pinned
 0.16.0 (2026-11-22).* The invoke-slice gate reads `+.tool-versions+` and
 hard-fails on any other `+zig version+`, so a developer whose mise resolved
