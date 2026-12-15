@@ -44,6 +44,8 @@ pub const EmitError = error{
     NonFiniteNumber,
     /// A number or escape did not fit its formatting buffer.
     NumberTooLong,
+    /// Containers nested deeper than `storemod.max_value_depth`.
+    NestingTooDeep,
     OutOfMemory,
 };
 
@@ -113,6 +115,12 @@ fn plainInteger(s: []const u8, buf: *[24]u8) ?[]const u8 {
 }
 
 fn writeValue(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: std.json.Value) EmitError!void {
+    return writeValueWithin(out, a, v, storemod.max_value_depth);
+}
+
+/// `depth_left` is how many more container levels may open. The recursion is
+/// bounded by it, so no input can overflow the stack.
+fn writeValueWithin(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: std.json.Value, depth_left: usize) EmitError!void {
     switch (v) {
         .null => try out.appendSlice(a, "null"),
         .bool => |b| try out.appendSlice(a, if (b) "true" else "false"),
@@ -140,14 +148,16 @@ fn writeValue(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: std.jso
         },
         .string => |s| try writeJsonString(out, a, s),
         .array => |arr| {
+            if (depth_left == 0) return error.NestingTooDeep;
             try out.append(a, '[');
             for (arr.items, 0..) |item, i| {
                 if (i != 0) try out.append(a, ',');
-                try writeValue(out, a, item);
+                try writeValueWithin(out, a, item, depth_left - 1);
             }
             try out.append(a, ']');
         },
         .object => |obj| {
+            if (depth_left == 0) return error.NestingTooDeep;
             try out.append(a, '{');
             var i: usize = 0;
             var it = obj.iterator();
@@ -155,7 +165,7 @@ fn writeValue(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: std.jso
                 if (i != 0) try out.append(a, ',');
                 try writeJsonString(out, a, entry.key_ptr.*);
                 try out.append(a, ':');
-                try writeValue(out, a, entry.value_ptr.*);
+                try writeValueWithin(out, a, entry.value_ptr.*, depth_left - 1);
                 i += 1;
             }
             try out.append(a, '}');
@@ -405,6 +415,35 @@ test "writeValue returns an error, never panics, on a float JSON cannot carry" {
     out.clearRetainingCapacity();
     try writeValue(&out, a, .{ .integer = std.math.minInt(i64) });
     try std.testing.expectEqualStrings("-9223372036854775808", out.items);
+}
+
+test "writeValue returns an error, never overflows the stack, on a deeply nested value" {
+    // 200k nested arrays in a grade segfaulted `voc invoke` (exit 134): the
+    // parser is iterative, this writer recurses. Store.load refuses such a
+    // store; this guards a `Value` that reaches the writer any other way.
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const depth = 200_000;
+    const src = try gpa.alloc(u8, 2 * depth);
+    defer gpa.free(src);
+    @memset(src[0..depth], '[');
+    @memset(src[depth..], ']');
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), src, .{});
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(gpa);
+    try std.testing.expectError(error.NestingTooDeep, writeValue(&out, gpa, v));
+
+    // Exactly at the bound is written.
+    out.clearRetainingCapacity();
+    const at = "[" ** storemod.max_value_depth ++ "]" ** storemod.max_value_depth;
+    const ok = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), at, .{});
+    try writeValue(&out, gpa, ok);
+    try std.testing.expectEqualStrings(at, out.items);
+    out.clearRetainingCapacity();
+    const over = "[" ** (storemod.max_value_depth + 1) ++ "]" ** (storemod.max_value_depth + 1);
+    const bad = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), over, .{});
+    try std.testing.expectError(error.NestingTooDeep, writeValue(&out, gpa, bad));
 }
 
 test "integral numbers emit as plain integers however they are spelled" {

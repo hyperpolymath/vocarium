@@ -13,6 +13,9 @@
 #      critical-paraphrase -> exit 1, witness edge named). Neither an empty
 #      store, a stubbed method, nor a broken emitter can pass both.
 #   4. An unwarranted edge is refused at the store door (exit 2).
+#   5. Malformed graphs (self-loop, wrong arity, duplicate edge id, cycle, two
+#      producers of one trope, over-deep grade) are refused at the store door
+#      (exit 2, fault and edge named) by both verbs, with nothing on stdout.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -90,4 +93,37 @@ else
   grep -q 'unknown warrant' "$TMP/neg.err" || fail "refusal did not name the warrant fault"
 fi
 
-echo "GATE PASS: invoke slice proven (use-relativity + warrant door + unit tests)"
+# --- 5. malformed graphs refused at the store door --------------------------
+# Each store here was once ACCEPTED, and voc emitted IR for it that tropecheck
+# faults on, wrongly accepts, or (deep nesting) crashed voc itself. Both verbs
+# must refuse with exit 2 and name the fault and the edge; nothing may reach
+# stdout. A crash (exit 134) or an emitted document fails the gate.
+refused() { # <fixture> <fault substring> <edge id>
+  local name="$1" fault="$2" edge="$3" rc verb
+  local f="tests/e2e/fixtures/refused/${name}.jsonl"
+  [[ -f "$f" ]] || fail "missing fixture: $f"
+  for verb in ingest invoke; do
+    rc=0
+    if [[ "$verb" = ingest ]]; then
+      "$VOC" ingest "$f" > "$TMP/ref.out" 2> "$TMP/ref.err" || rc=$?
+    else
+      "$VOC" invoke --store "$f" --use-model casual-note t_c > "$TMP/ref.out" 2> "$TMP/ref.err" || rc=$?
+    fi
+    [[ "$rc" -eq 2 ]] || fail "${name} (${verb}): expected validation exit 2, got ${rc}"
+    [[ ! -s "$TMP/ref.out" ]] || fail "${name} (${verb}): wrote to stdout despite refusing"
+    grep -qF -- "$fault" "$TMP/ref.err" || fail "${name} (${verb}): refusal did not name the fault (${fault})"
+    grep -qF -- "[${edge}]" "$TMP/ref.err" || fail "${name} (${verb}): refusal did not name the edge (${edge})"
+  done
+  return 0
+}
+refused self-loop "self-loop" e_loop
+refused fuse-arity "fuse takes exactly 2 inputs" e_fuse1
+refused non-fuse-arity "takes exactly 1 input" e_two
+refused duplicate-edge-id "duplicate edge id" e_dup
+refused cycle "on a cycle" e_ab
+refused two-producers "already produced by an earlier edge" e_second
+refused deep-nesting "nested too deeply" e_deep
+REFUSED_N="$(find tests/e2e/fixtures/refused -name '*.jsonl' | wc -l)"
+[[ "$REFUSED_N" -eq 7 ]] || fail "tests/e2e/fixtures/refused has ${REFUSED_N} fixtures but 7 are asserted (unwired fixture)"
+
+echo "GATE PASS: invoke slice proven (use-relativity + warrant door + graph door + unit tests)"

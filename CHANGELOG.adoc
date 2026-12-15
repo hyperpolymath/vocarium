@@ -10,6 +10,25 @@ https://semver.org/spec/v2.0.0.html[Semantic Versioning].
 
 ==== Fixed
 
+* *`+voc+` accepted a trope with two producer edges, and crashed on a deeply
+nested grade (2026-12-15).* Found by probing the binary after the 2026-12-07
+graph checks. Two edges with the same `+output+` were accepted and emitted;
+`+tropecheck-rs+` at the gate pin faults on that document (`+node "c" already
+produced by edge "e1"+`; the calculus lists duplicate producers as a validation
+fault). `+Store.load+` now refuses the second producer, naming its line and
+edge id. A grade holding 2,000,000 nested arrays passed `+voc ingest+` and then
+killed `+voc invoke+` with a stack overflow (SIGSEGV, exit 134): the JSON
+parser is iterative, the emitter recurses. Grades and floors are now limited
+to 64 levels of nesting on load (the IR's grade has 4), and the emitter returns
+`+NestingTooDeep+` instead of recursing without bound.
+
+* *The graph refusals are now proven at the binary, not only in unit tests
+(2026-12-15).* `+tests/e2e/invoke_slice.sh+` step 5 runs `+voc ingest+` and
+`+voc invoke+` on seven fixtures under `+tests/e2e/fixtures/refused/+`
+(self-loop, both arity faults, duplicate edge id, cycle, two producers, deep
+nesting) and requires exit 2, the fault and edge id on stderr, and an empty
+stdout.
+
 * *`+voc+` accepted stores that are not well-formed DAGs, and panicked on a
 large float (2026-12-07).* Found by reading, then confirmed by running the
 unmodified binary. `+Store.load+` now refuses, with the line and edge id: a
