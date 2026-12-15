@@ -14,13 +14,14 @@
 #      store, a stubbed method, nor a broken emitter can pass both.
 #   4. An unwarranted edge is refused at the store door (exit 2).
 #   5. Malformed graphs (self-loop, wrong arity, duplicate edge id, cycle, two
-#      producers of one trope, over-deep grade) are refused at the store door
+#      producers of one trope, over-deep grade, a merge the effect does not allow,
+#      a fuse of one trope with itself) are refused at the store door
 #      (exit 2, fault and edge named) by both verbs, with nothing on stdout.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 ZIG_EXPECTED="$(awk '$1=="zig"{print $2}' .tool-versions)"
-TROPECHECK_PIN="0dceab68459d46b2cda22137c261023223c30e9a"
+TROPECHECK_PIN="a964ea7bda051e6657016bb6a8ee83d8f7dfa5f5"
 
 fail() { echo "GATE FAIL: $*" >&2; exit 1; }
 
@@ -123,7 +124,10 @@ refused duplicate-edge-id "duplicate edge id" e_dup
 refused cycle "on a cycle" e_ab
 refused two-producers "already produced by an earlier edge" e_second
 refused deep-nesting "nested too deeply" e_deep
+refused fuse-single-merge "fuse must carry merge Fused" e_single
+refused non-fuse-fused-merge "must carry merge Single" e_fused
+refused fuse-duplicate-input "fuse takes two distinct inputs" e_twice
 REFUSED_N="$(find tests/e2e/fixtures/refused -name '*.jsonl' | wc -l)"
-[[ "$REFUSED_N" -eq 7 ]] || fail "tests/e2e/fixtures/refused has ${REFUSED_N} fixtures but 7 are asserted (unwired fixture)"
+[[ "$REFUSED_N" -eq 10 ]] || fail "tests/e2e/fixtures/refused has ${REFUSED_N} fixtures but 10 are asserted (unwired fixture)"
 
 echo "GATE PASS: invoke slice proven (use-relativity + warrant door + graph door + unit tests)"

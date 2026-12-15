@@ -166,7 +166,9 @@ pub const Store = struct {
     ///
     /// GRAPH: an accepted store is a DAG of well-formed edges — unique
     /// non-empty edge ids, fuse with exactly 2 inputs and every other effect
-    /// with exactly 1 (the IR schema's arity rule), no self-loops, no cycles,
+    /// with exactly 1 (the IR schema's arity rule), a fuse of two distinct
+    /// tropes, no fuse declaring merge Single and no other effect declaring
+    /// merge Fused (the schema's merge-by-effect rule), no self-loops, no cycles,
     /// and at most one producer edge per trope (the calculus makes duplicate
     /// producers a validation fault). Grades and floors nest at most
     /// `max_value_depth` deep.
@@ -240,6 +242,9 @@ pub const Store = struct {
                         else => return self.fail(lineno, "edge: inputs must be strings"),
                     };
                 }
+                const is_fuse = std.mem.eql(u8, effect, "fuse");
+                if (is_fuse and std.mem.eql(u8, inputs[0], inputs[1]))
+                    return self.failOn(lineno, "edge: fuse takes two distinct inputs (a trope fused with itself blends nothing)", id);
                 const output = getString(obj, "output") orelse return self.fail(lineno, "edge: missing output");
                 for (inputs) |inp| {
                     if (std.mem.eql(u8, inp, output))
@@ -252,6 +257,20 @@ pub const Store = struct {
                 if (grade != .object) return self.fail(lineno, "edge: grade must be an object");
                 if (!nestingWithin(grade, max_value_depth))
                     return self.failOn(lineno, "edge: grade is nested too deeply", id);
+                // The schema ties the merge kind to the effect: only fuse
+                // blends, so only fuse carries Fused, and a fuse that says
+                // Single claims a singleness it does not have. The grade stays
+                // opaque (ADR-0002 §4): this reads one kind tag and refuses
+                // only the two mismatches it can name. A grade with no merge,
+                // or any other kind, still goes to tropecheck, which faults it.
+                const merge_k: []const u8 = switch (grade.object.get("merge") orelse std.json.Value{ .null = {} }) {
+                    .object => |m| getString(m, "k") orelse "",
+                    else => "",
+                };
+                if (is_fuse and std.mem.eql(u8, merge_k, "Single"))
+                    return self.failOn(lineno, "edge: fuse must carry merge Fused (Single on a fuse is false singleness)", id);
+                if (!is_fuse and std.mem.eql(u8, merge_k, "Fused"))
+                    return self.failOn(lineno, "edge: a non-fuse effect must carry merge Single (only fuse blends)", id);
                 const warrant_id = getString(obj, "warrant_id") orelse
                     return self.fail(lineno, "edge: missing warrant_id (a stored loss-shape is a claim; every claim needs a warrant)");
                 if (warrant_id.len == 0)
@@ -546,6 +565,9 @@ test {
 const t_grade =
     \\{"fate":{"quality":{"k":"Present"},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Single"}}
 ;
+const t_grade_fused =
+    \\{"fate":{"quality":{"k":"Present"},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Fused","tau":"t"}}
+;
 const t_head =
     \\{"t":"warrant","id":"w"}
     \\{"t":"trope","id":"a","quality":"q","bearer":"b","context":"c","record":"r"}
@@ -565,8 +587,14 @@ fn expectFault(comptime edges: []const u8, line: usize, needle: []const u8, subj
 }
 
 fn edgeLine(comptime id: []const u8, comptime effect: []const u8, comptime inputs: []const u8, comptime output: []const u8) []const u8 {
+    // A fuse carries the labelled merge; every other effect carries Single.
+    const grade = if (std.mem.eql(u8, effect, "fuse")) t_grade_fused else t_grade;
+    return edgeLineGraded(id, effect, inputs, output, grade);
+}
+
+fn edgeLineGraded(comptime id: []const u8, comptime effect: []const u8, comptime inputs: []const u8, comptime output: []const u8, comptime grade: []const u8) []const u8 {
     return "{\"t\":\"edge\",\"id\":\"" ++ id ++ "\",\"effect\":\"" ++ effect ++ "\",\"inputs\":" ++ inputs ++
-        ",\"output\":\"" ++ output ++ "\",\"grade\":" ++ t_grade ++ ",\"warrant_id\":\"w\"}\n";
+        ",\"output\":\"" ++ output ++ "\",\"grade\":" ++ grade ++ ",\"warrant_id\":\"w\"}\n";
 }
 
 test "self-loop edge is refused" {
@@ -582,6 +610,17 @@ test "fuse arity: fuse takes exactly two inputs" {
 test "non-fuse arity: every other effect takes exactly one input" {
     inline for (.{ "preserve", "project", "collapse", "detach", "attenuate" }) |eff| {
         try expectFault(comptime edgeLine("e1", eff, "[\"a\",\"b\"]", "c"), 6, "takes exactly 1 input", "e1");
+    }
+}
+
+test "a fuse must carry Fused, and name two distinct inputs" {
+    try expectFault(comptime edgeLineGraded("e1", "fuse", "[\"a\",\"b\"]", "c", t_grade), 6, "fuse must carry merge Fused", "e1");
+    try expectFault(comptime edgeLine("e1", "fuse", "[\"a\",\"a\"]", "c"), 6, "two distinct inputs", "e1");
+}
+
+test "only a fuse may carry Fused" {
+    inline for (.{ "preserve", "project", "collapse", "detach", "attenuate" }) |eff| {
+        try expectFault(comptime edgeLineGraded("e1", eff, "[\"a\"]", "c", t_grade_fused), 6, "must carry merge Single", "e1");
     }
 }
 

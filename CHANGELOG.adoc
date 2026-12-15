@@ -10,6 +10,25 @@ https://semver.org/spec/v2.0.0.html[Semantic Versioning].
 
 ==== Fixed
 
+* *`+voc+` emitted a fuse declaring merge `+Single+`, a non-fuse edge declaring
+`+Fused+`, and a fuse of one trope with itself (2026-12-15).* trope-checker now
+refuses all three as validation faults (its pull requests 141 and 142: the
+schema ties the merge kind to the effect, and a fuse takes two distinct
+inputs). At the old gate pin `+0dceab6+` the checker answered `+p-sufficient+`
+for each, so a store claiming false singleness on a fuse got a verdict.
+`+Store.load+` now refuses them, naming the line and edge id. The grade stays
+opaque (ADR-0002 §4): the door reads one kind tag and refuses only these two
+mismatches; a grade with no merge, or any other kind, still goes to the checker,
+which faults it. Three fixtures under `+tests/e2e/fixtures/refused/+` and two
+unit tests pin it; step 5 of the gate now asserts ten refusals.
+
+* *Stack coherence: the checker pin (2026-12-15).* The invoke-slice gate pins
+trope-checker at `+a964ea7+` (was `+0dceab6+`). The new pin carries the loss
+addition overflow fix (pull request 135) and the stricter decoder and schema
+(141, 142). `+zig build test+` (32 tests) and `+tests/e2e/invoke_slice.sh+` pass
+at the new pin (Zig 0.16.0, run locally). hermeneia moves to the same commit in
+its own pull request; haec is not moved here.
+
 * *`+voc+` accepted a trope with two producer edges, and crashed on a deeply
 nested grade (2026-12-15).* Found by probing the binary after the 2026-12-07
 graph checks. Two edges with the same `+output+` were accepted and emitted;
