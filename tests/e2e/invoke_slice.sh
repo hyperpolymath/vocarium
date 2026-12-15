@@ -22,7 +22,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 ZIG_EXPECTED="$(awk '$1=="zig"{print $2}' .tool-versions)"
-TROPECHECK_PIN="0dceab68459d46b2cda22137c261023223c30e9a"
+TROPECHECK_PIN="a964ea7bda051e6657016bb6a8ee83d8f7dfa5f5"
 
 fail() { echo "GATE FAIL: $*" >&2; exit 1; }
 
