@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MPL-2.0
+# Negative gate fixture (self-loop): must be refused at the store door (exit 2).
+{"t":"warrant","id":"w","text":"gate fixture"}
+{"t":"use_model","id":"casual-note","floor":{"fate":{"quality":{"k":"Attenuated","delta":10}}}}
+{"t":"trope","id":"t_a","quality":"q","bearer":"b","context":"c","record":"r"}
+{"t":"trope","id":"t_b","quality":"q","bearer":"b","context":"c","record":"r"}
+{"t":"trope","id":"t_c","quality":"q","bearer":"b","context":"c","record":"r"}
+{"t":"edge","id":"e_loop","effect":"attenuate","inputs":["t_a"],"output":"t_a","grade":{"fate":{"quality":{"k":"Present"},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Single"}},"warrant_id":"w"}

@@ -65,7 +65,31 @@ pub const UseModel = struct {
     floor: std.json.Value, // opaque floor grade
 };
 
+/// Deepest container nesting accepted in a grade or floor (the value itself
+/// is level 1). The IR's grade is 4 levels deep; this is a structural bound on
+/// the wire shape, not a reading of the grading algebra. It exists because
+/// the emitter recurses over these values: unbounded depth overflowed the
+/// stack (`voc invoke` died with SIGSEGV on 200k nested arrays).
+pub const max_value_depth = 64;
+
 const effects = [_][]const u8{ "preserve", "project", "collapse", "detach", "attenuate", "fuse" };
+
+/// True iff `v`'s containers nest at most `limit` deep. Recursion is bounded
+/// by `limit` itself, so this is safe on any input.
+fn nestingWithin(v: std.json.Value, limit: usize) bool {
+    switch (v) {
+        .array => |arr| {
+            if (limit == 0) return false;
+            for (arr.items) |item| if (!nestingWithin(item, limit - 1)) return false;
+        },
+        .object => |obj| {
+            if (limit == 0) return false;
+            for (obj.values()) |item| if (!nestingWithin(item, limit - 1)) return false;
+        },
+        else => {},
+    }
+    return true;
+}
 
 fn isEffect(s: []const u8) bool {
     for (effects) |e| if (std.mem.eql(u8, e, s)) return true;
@@ -142,7 +166,10 @@ pub const Store = struct {
     ///
     /// GRAPH: an accepted store is a DAG of well-formed edges — unique
     /// non-empty edge ids, fuse with exactly 2 inputs and every other effect
-    /// with exactly 1 (the IR schema's arity rule), no self-loops, no cycles.
+    /// with exactly 1 (the IR schema's arity rule), no self-loops, no cycles,
+    /// and at most one producer edge per trope (the calculus makes duplicate
+    /// producers a validation fault). Grades and floors nest at most
+    /// `max_value_depth` deep.
     /// These are structural facts about the wire shape, not the grading
     /// algebra, which stays opaque here (ADR-0002 §4).
     pub fn load(gpa: std.mem.Allocator, bytes: []const u8, diag: *Diag) StoreError!Store {
@@ -155,6 +182,8 @@ pub const Store = struct {
         // Edge ids seen so far (the IR requires them unique; tropecheck faults
         // on a duplicate, and a consumer keyed on edge id would mis-attribute).
         var edge_ids: std.StringHashMapUnmanaged(void) = .empty;
+        // Tropes that already have a producer edge (the IR allows one each).
+        var produced: std.StringHashMapUnmanaged(void) = .empty;
 
         var it = std.mem.splitScalar(u8, bytes, '\n');
         var lineno: usize = 0;
@@ -216,8 +245,13 @@ pub const Store = struct {
                     if (std.mem.eql(u8, inp, output))
                         return self.failOn(lineno, "edge: self-loop (the output is one of the edge's own inputs)", id);
                 }
+                const out_gop = produced.getOrPut(a, output) catch return StoreError.OutOfMemory;
+                if (out_gop.found_existing)
+                    return self.failOn(lineno, "edge: output trope is already produced by an earlier edge (the IR allows one producer per trope)", id);
                 const grade = obj.get("grade") orelse return self.fail(lineno, "edge: missing grade");
                 if (grade != .object) return self.fail(lineno, "edge: grade must be an object");
+                if (!nestingWithin(grade, max_value_depth))
+                    return self.failOn(lineno, "edge: grade is nested too deeply", id);
                 const warrant_id = getString(obj, "warrant_id") orelse
                     return self.fail(lineno, "edge: missing warrant_id (a stored loss-shape is a claim; every claim needs a warrant)");
                 if (warrant_id.len == 0)
@@ -236,6 +270,8 @@ pub const Store = struct {
                 const id = getString(obj, "id") orelse return self.fail(lineno, "use_model: missing id");
                 const floor = obj.get("floor") orelse return self.fail(lineno, "use_model: missing floor");
                 if (floor != .object) return self.fail(lineno, "use_model: floor must be an object");
+                if (!nestingWithin(floor, max_value_depth))
+                    return self.failOn(lineno, "use_model: floor is nested too deeply", id);
                 const gop = self.use_models.getOrPut(a, id) catch return StoreError.OutOfMemory;
                 if (gop.found_existing) return self.fail(lineno, "duplicate use_model id");
                 gop.value_ptr.* = .{ .id = id, .floor = floor };
@@ -574,11 +610,40 @@ test "two-edge cycle is refused" {
 }
 
 test "longer cycle through a fuse is refused, naming an edge ON the cycle" {
-    // e0 (a->b) feeds the cycle but is not on it; the cycle is b->c->d->b.
-    try expectFault(comptime edgeLine("e0", "preserve", "[\"a\"]", "b") ++
+    // The cycle is b->c->b (e1, then e2 fusing a in). e0 (c->d) is recorded
+    // first and is downstream of the cycle but not on it; a is upstream.
+    try expectFault(comptime edgeLine("e0", "preserve", "[\"c\"]", "d") ++
         edgeLine("e1", "preserve", "[\"b\"]", "c") ++
-        edgeLine("e2", "preserve", "[\"c\"]", "d") ++
-        edgeLine("e3", "fuse", "[\"a\",\"d\"]", "b"), 7, "cycle", "e1");
+        edgeLine("e2", "fuse", "[\"a\",\"c\"]", "b"), 7, "cycle", "e1");
+}
+
+test "a trope produced by two edges is refused" {
+    // The IR allows one producer per node (calculus: "duplicate producers for
+    // a node" is a validation fault); tropecheck faults on the emitted document.
+    try expectFault(comptime edgeLine("e1", "preserve", "[\"a\"]", "c") ++
+        edgeLine("e2", "attenuate", "[\"b\"]", "c"), 7, "already produced by an earlier edge", "e2");
+    // also when the second producer is a fuse
+    try expectFault(comptime edgeLine("e1", "preserve", "[\"a\"]", "d") ++
+        edgeLine("e2", "fuse", "[\"b\",\"c\"]", "d"), 7, "already produced by an earlier edge", "e2");
+}
+
+fn nested(comptime depth: usize) []const u8 {
+    return "[" ** depth ++ "]" ** depth;
+}
+
+test "a grade or floor nested beyond the bound is refused, at the bound accepted" {
+    // The grade object is level 1, "x" 's arrays are levels 2..; so
+    // max_value_depth - 1 arrays is the deepest accepted value.
+    const ok = "{\"t\":\"edge\",\"id\":\"e1\",\"effect\":\"preserve\",\"inputs\":[\"a\"],\"output\":\"b\",\"grade\":{\"x\":" ++
+        comptime nested(max_value_depth - 1) ++ "},\"warrant_id\":\"w\"}\n";
+    var diag = Diag{};
+    var s = try Store.load(std.testing.allocator, t_head ++ ok, &diag);
+    s.deinit();
+
+    try expectFault("{\"t\":\"edge\",\"id\":\"e1\",\"effect\":\"preserve\",\"inputs\":[\"a\"],\"output\":\"b\",\"grade\":{\"x\":" ++
+        comptime nested(max_value_depth) ++ "},\"warrant_id\":\"w\"}\n", 6, "grade is nested too deeply", "e1");
+    try expectFault("{\"t\":\"use_model\",\"id\":\"u9\",\"floor\":{\"x\":{\"y\":" ++
+        comptime nested(max_value_depth - 1) ++ "}}}\n", 6, "floor is nested too deeply", "u9");
 }
 
 test "referential faults carry the edge's line and id" {
