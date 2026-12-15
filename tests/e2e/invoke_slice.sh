@@ -99,20 +99,22 @@ fi
 # must refuse with exit 2 and name the fault and the edge; nothing may reach
 # stdout. A crash (exit 134) or an emitted document fails the gate.
 refused() { # <fixture> <fault substring> <edge id>
-  local f="tests/e2e/fixtures/refused/$1.jsonl" rc
-  [ -f "$f" ] || fail "missing fixture: $f"
+  local name="$1" fault="$2" edge="$3" rc verb
+  local f="tests/e2e/fixtures/refused/${name}.jsonl"
+  [[ -f "$f" ]] || fail "missing fixture: $f"
   for verb in ingest invoke; do
     rc=0
-    if [ "$verb" = ingest ]; then
+    if [[ "$verb" = ingest ]]; then
       "$VOC" ingest "$f" > "$TMP/ref.out" 2> "$TMP/ref.err" || rc=$?
     else
       "$VOC" invoke --store "$f" --use-model casual-note t_c > "$TMP/ref.out" 2> "$TMP/ref.err" || rc=$?
     fi
-    [ "$rc" -eq 2 ] || fail "$1 ($verb): expected validation exit 2, got ${rc}"
-    [ ! -s "$TMP/ref.out" ] || fail "$1 ($verb): wrote to stdout despite refusing"
-    grep -qF -- "$2" "$TMP/ref.err" || fail "$1 ($verb): refusal did not name the fault ($2)"
-    grep -qF -- "[$3]" "$TMP/ref.err" || fail "$1 ($verb): refusal did not name the edge ($3)"
+    [[ "$rc" -eq 2 ]] || fail "${name} (${verb}): expected validation exit 2, got ${rc}"
+    [[ ! -s "$TMP/ref.out" ]] || fail "${name} (${verb}): wrote to stdout despite refusing"
+    grep -qF -- "$fault" "$TMP/ref.err" || fail "${name} (${verb}): refusal did not name the fault (${fault})"
+    grep -qF -- "[${edge}]" "$TMP/ref.err" || fail "${name} (${verb}): refusal did not name the edge (${edge})"
   done
+  return 0
 }
 refused self-loop "self-loop" e_loop
 refused fuse-arity "fuse takes exactly 2 inputs" e_fuse1
@@ -122,6 +124,6 @@ refused cycle "on a cycle" e_ab
 refused two-producers "already produced by an earlier edge" e_second
 refused deep-nesting "nested too deeply" e_deep
 REFUSED_N="$(find tests/e2e/fixtures/refused -name '*.jsonl' | wc -l)"
-[ "$REFUSED_N" -eq 7 ] || fail "tests/e2e/fixtures/refused has ${REFUSED_N} fixtures but 7 are asserted (unwired fixture)"
+[[ "$REFUSED_N" -eq 7 ]] || fail "tests/e2e/fixtures/refused has ${REFUSED_N} fixtures but 7 are asserted (unwired fixture)"
 
 echo "GATE PASS: invoke slice proven (use-relativity + warrant door + graph door + unit tests)"
