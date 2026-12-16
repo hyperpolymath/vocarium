@@ -74,6 +74,17 @@ pub const max_value_depth = 64;
 
 const effects = [_][]const u8{ "preserve", "project", "collapse", "detach", "attenuate", "fuse" };
 
+/// The tag of a grade's merge (`grade.merge.k`), or null when it is absent or
+/// not a string. This is the one place the door reads inside a grade: which
+/// tag an effect may carry is a rule of the wire shape (the IR schema states
+/// it), not of the grading algebra.
+fn mergeTag(grade: std.json.Value) ?[]const u8 {
+    if (grade != .object) return null;
+    const merge = grade.object.get("merge") orelse return null;
+    if (merge != .object) return null;
+    return Store.getString(merge.object, "k");
+}
+
 /// True iff `v`'s containers nest at most `limit` deep. Recursion is bounded
 /// by `limit` itself, so this is safe on any input.
 fn nestingWithin(v: std.json.Value, limit: usize) bool {
@@ -167,6 +178,8 @@ pub const Store = struct {
     /// GRAPH: an accepted store is a DAG of well-formed edges — unique
     /// non-empty edge ids, fuse with exactly 2 inputs and every other effect
     /// with exactly 1 (the IR schema's arity rule), no self-loops, no cycles,
+    /// a fuse's two inputs distinct and its grade's merge tagged Fused, no
+    /// other effect's merge tagged Fused (the IR schema's rule on fuse),
     /// and at most one producer edge per trope (the calculus makes duplicate
     /// producers a validation fault). Grades and floors nest at most
     /// `max_value_depth` deep.
@@ -240,6 +253,9 @@ pub const Store = struct {
                         else => return self.fail(lineno, "edge: inputs must be strings"),
                     };
                 }
+                const is_fuse = std.mem.eql(u8, effect, "fuse");
+                if (is_fuse and std.mem.eql(u8, inputs[0], inputs[1]))
+                    return self.failOn(lineno, "edge: fuse takes two distinct inputs (the same trope is named twice)", id);
                 const output = getString(obj, "output") orelse return self.fail(lineno, "edge: missing output");
                 for (inputs) |inp| {
                     if (std.mem.eql(u8, inp, output))
@@ -252,6 +268,14 @@ pub const Store = struct {
                 if (grade != .object) return self.fail(lineno, "edge: grade must be an object");
                 if (!nestingWithin(grade, max_value_depth))
                     return self.failOn(lineno, "edge: grade is nested too deeply", id);
+                // The effect fixes the merge tag (trope-checker's schema, if/then/else on
+                // fuse): a fuse blends two tropes, so a Single there is false
+                // singleness; no other effect blends, so none may claim Fused.
+                const fused = if (mergeTag(grade)) |k| std.mem.eql(u8, k, "Fused") else false;
+                if (is_fuse and !fused)
+                    return self.failOn(lineno, "edge: fuse must carry a Fused merge (grade.merge.k)", id);
+                if (!is_fuse and fused)
+                    return self.failOn(lineno, "edge: only fuse may carry a Fused merge (this effect blends nothing)", id);
                 const warrant_id = getString(obj, "warrant_id") orelse
                     return self.fail(lineno, "edge: missing warrant_id (a stored loss-shape is a claim; every claim needs a warrant)");
                 if (warrant_id.len == 0)
@@ -546,6 +570,9 @@ test {
 const t_grade =
     \\{"fate":{"quality":{"k":"Present"},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Single"}}
 ;
+const t_grade_fused =
+    \\{"fate":{"quality":{"k":"Present"},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Fused","tau":"t"}}
+;
 const t_head =
     \\{"t":"warrant","id":"w"}
     \\{"t":"trope","id":"a","quality":"q","bearer":"b","context":"c","record":"r"}
@@ -564,9 +591,15 @@ fn expectFault(comptime edges: []const u8, line: usize, needle: []const u8, subj
     try std.testing.expectEqualStrings(subject, diag.subject());
 }
 
+// A fuse carries the Fused grade, every other effect the Single one: the only
+// well-formed pairing.
 fn edgeLine(comptime id: []const u8, comptime effect: []const u8, comptime inputs: []const u8, comptime output: []const u8) []const u8 {
+    return edgeLineG(id, effect, inputs, output, if (std.mem.eql(u8, effect, "fuse")) t_grade_fused else t_grade);
+}
+
+fn edgeLineG(comptime id: []const u8, comptime effect: []const u8, comptime inputs: []const u8, comptime output: []const u8, comptime grade: []const u8) []const u8 {
     return "{\"t\":\"edge\",\"id\":\"" ++ id ++ "\",\"effect\":\"" ++ effect ++ "\",\"inputs\":" ++ inputs ++
-        ",\"output\":\"" ++ output ++ "\",\"grade\":" ++ t_grade ++ ",\"warrant_id\":\"w\"}\n";
+        ",\"output\":\"" ++ output ++ "\",\"grade\":" ++ grade ++ ",\"warrant_id\":\"w\"}\n";
 }
 
 test "self-loop edge is refused" {
@@ -583,6 +616,21 @@ test "non-fuse arity: every other effect takes exactly one input" {
     inline for (.{ "preserve", "project", "collapse", "detach", "attenuate" }) |eff| {
         try expectFault(comptime edgeLine("e1", eff, "[\"a\",\"b\"]", "c"), 6, "takes exactly 1 input", "e1");
     }
+}
+
+test "fuse merge: a fuse must carry Fused, and only a fuse may" {
+    // trope-checker refuses both (a964ea7); voc emitted IR for them before.
+    try expectFault(comptime edgeLineG("e1", "fuse", "[\"a\",\"b\"]", "c", t_grade), 6, "fuse must carry a Fused merge", "e1");
+    // a fuse with no merge at all, or a merge that is not an object, carries no Fused either
+    try expectFault(comptime edgeLineG("e1", "fuse", "[\"a\",\"b\"]", "c", "{\"g\":1}"), 6, "fuse must carry a Fused merge", "e1");
+    try expectFault(comptime edgeLineG("e1", "fuse", "[\"a\",\"b\"]", "c", "{\"merge\":\"Fused\"}"), 6, "fuse must carry a Fused merge", "e1");
+    inline for (.{ "preserve", "project", "collapse", "detach", "attenuate" }) |eff| {
+        try expectFault(comptime edgeLineG("e1", eff, "[\"a\"]", "c", t_grade_fused), 6, "only fuse may carry a Fused merge", "e1");
+    }
+}
+
+test "fuse inputs: the two inputs must differ" {
+    try expectFault(comptime edgeLine("e1", "fuse", "[\"a\",\"a\"]", "c"), 6, "fuse takes two distinct inputs", "e1");
 }
 
 test "well-formed fuse and a diamond are accepted" {
