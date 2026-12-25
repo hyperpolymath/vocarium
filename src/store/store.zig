@@ -292,6 +292,7 @@ pub const Store = struct {
                 }) catch return StoreError.OutOfMemory;
             } else if (std.mem.eql(u8, t, "use_model")) {
                 const id = getString(obj, "id") orelse return self.fail(lineno, "use_model: missing id");
+                if (id.len == 0) return self.fail(lineno, "use_model: empty id");
                 const floor = obj.get("floor") orelse return self.fail(lineno, "use_model: missing floor");
                 if (floor != .object) return self.fail(lineno, "use_model: floor must be an object");
                 if (!nestingWithin(floor, max_value_depth))
@@ -302,7 +303,12 @@ pub const Store = struct {
             } else if (std.mem.eql(u8, t, "warrant")) {
                 const id = getString(obj, "id") orelse return self.fail(lineno, "warrant: missing id");
                 if (id.len == 0) return self.fail(lineno, "warrant: empty id");
-                self.warrants.put(a, id, {}) catch return StoreError.OutOfMemory;
+                // A warrant id names one warrant. A second record under the same
+                // id would leave every edge citing it ambiguous about which
+                // warrant backs the claim, so it is refused like any other
+                // duplicate id (trope, edge, use_model), never silently merged.
+                const wgop = self.warrants.getOrPut(a, id) catch return StoreError.OutOfMemory;
+                if (wgop.found_existing) return self.failOn(lineno, "duplicate warrant id", id);
             } else if (std.mem.eql(u8, t, "revocation")) {
                 return self.fail(lineno, "revocation records are reserved for M2 (revoke is not implemented)");
             } else {
@@ -646,6 +652,24 @@ test "well-formed fuse and a diamond are accepted" {
 test "duplicate edge id is refused" {
     try expectFault(comptime edgeLine("e1", "preserve", "[\"a\"]", "b") ++
         edgeLine("e1", "attenuate", "[\"b\"]", "c"), 7, "duplicate edge id", "e1");
+}
+
+test "duplicate warrant id is refused, naming the warrant" {
+    // t_head already declares warrant "w" on line 1.
+    try expectFault("{\"t\":\"warrant\",\"id\":\"w\"}\n", 6, "duplicate warrant id", "w");
+    // ... also when the second record differs in its other fields
+    try expectFault("{\"t\":\"warrant\",\"id\":\"w\",\"text\":\"another\"}\n", 6, "duplicate warrant id", "w");
+}
+
+test "a second, distinct warrant is accepted" {
+    var diag = Diag{};
+    var s = try Store.load(std.testing.allocator, t_head ++ "{\"t\":\"warrant\",\"id\":\"w2\"}\n", &diag);
+    defer s.deinit();
+    try std.testing.expectEqual(@as(usize, 2), s.warrants.count());
+}
+
+test "empty use_model id is refused" {
+    try expectFault("{\"t\":\"use_model\",\"id\":\"\",\"floor\":{}}\n", 6, "use_model: empty id", "");
 }
 
 test "empty edge id is refused" {
