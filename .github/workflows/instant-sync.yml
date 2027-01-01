@@ -31,7 +31,7 @@ jobs:
           fi
       - name: Trigger Propagation
         if: steps.gate.outputs.present == 'true'
-        uses: peter-evans/repository-dispatch@v4.0.1
+        uses: peter-evans/repository-dispatch@v4.0.2
         with:
           token: ${{ secrets.FARM_DISPATCH_TOKEN }}
           repository: hyperpolymath/.git-private-farm
